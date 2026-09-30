@@ -4,31 +4,54 @@ project(ImpulseEngine LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(BUILD_SANDBOX "Build the headless scenario runner" ON)
+
 add_library(engine_core INTERFACE)
-target_include_directories(engine_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(engine_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(engine_core INTERFACE cxx_std_17)
 
-enable_testing()
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(impulse_tests src/tests/unit_tests/utest_engine3d.cpp)
+    target_link_libraries(impulse_tests PRIVATE engine_core)
 
-add_executable(impulse_tests
-    tests/test_physics.cpp
-)
-target_link_libraries(impulse_tests PRIVATE engine_core)
+    add_test(NAME unit_engine3d COMMAND impulse_tests)
+    set_tests_properties(unit_engine3d PROPERTIES LABELS "unit")
 
-if(MSVC)
-    target_compile_options(impulse_tests PRIVATE /W3)
-else()
-    target_compile_options(impulse_tests PRIVATE -Wall -Wextra)
+    add_executable(impulse_scenario_tests src/tests/scenario_tests/stest_scenarios.cpp)
+    target_link_libraries(impulse_scenario_tests PRIVATE engine_core)
+    add_test(NAME scenario_headless COMMAND impulse_scenario_tests)
+    set_tests_properties(scenario_headless PROPERTIES LABELS "scenario")
+
+    add_executable(impulse_stress_tests src/tests/scenario_tests/stest_stress.cpp)
+    target_link_libraries(impulse_stress_tests PRIVATE engine_core)
+    add_test(NAME stress_sphere_pit COMMAND impulse_stress_tests)
+    set_tests_properties(stress_sphere_pit PROPERTIES LABELS "stress")
 endif()
 
-add_test(NAME unit COMMAND impulse_tests --unit)
-set_tests_properties(unit PROPERTIES LABELS "unit")
+if(BUILD_SANDBOX)
+    if(WIN32)
+        add_library(imgui_runtime STATIC
+            imgui/imgui.cpp
+            imgui/imgui_draw.cpp
+            imgui/imgui_tables.cpp
+            imgui/imgui_widgets.cpp
+            imgui/backends/imgui_impl_win32.cpp
+            imgui/backends/imgui_impl_opengl2.cpp)
+        target_include_directories(imgui_runtime PUBLIC imgui imgui/backends)
+        if(MINGW)
+            target_compile_definitions(imgui_runtime PRIVATE
+                IMGUI_IMPL_WIN32_DISABLE_DWMAPI
+                IMGUI_DISABLE_WIN32_FUNCTIONS
+                IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
+        endif()
 
-add_test(NAME scenario_all COMMAND impulse_tests --scenario)
-set_tests_properties(scenario_all PROPERTIES LABELS "scenario")
-
-add_test(NAME stress_all COMMAND impulse_tests --stress)
-set_tests_properties(stress_all PROPERTIES LABELS "stress")
-
-add_test(NAME bench_phase COMMAND impulse_tests --phase)
-set_tests_properties(bench_phase PROPERTIES LABELS "benchmark")
+        add_executable(ImpulseSandbox WIN32 src/render/Win32Sandbox.cpp)
+        target_link_libraries(ImpulseSandbox PRIVATE engine_core imgui_runtime opengl32 gdi32 user32)
+        add_executable(ImpulseSandboxCLI src/sandbox/main.cpp)
+        target_link_libraries(ImpulseSandboxCLI PRIVATE engine_core)
+    else()
+        add_executable(ImpulseSandbox src/sandbox/main.cpp)
+        target_link_libraries(ImpulseSandbox PRIVATE engine_core)
+    endif()
+endif()

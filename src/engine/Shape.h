@@ -1,0 +1,58 @@
+#pragma once
+
+#include "engine/Math3D.h"
+
+#include <memory>
+
+enum class ShapeType {
+    Sphere,
+    Box,
+    Plane
+};
+
+class Shape {
+public:
+    virtual ~Shape() = default;
+    virtual ShapeType type() const = 0;
+    virtual Mat3 inertia(float mass) const = 0;
+};
+
+class SphereShape final : public Shape {
+public:
+    explicit SphereShape(float radius_) : radius(radius_) {}
+
+    ShapeType type() const override { return ShapeType::Sphere; }
+    Mat3 inertia(float mass) const override {
+        float value = (2.0f / 5.0f) * mass * radius * radius;
+        return Mat3(value, 0, 0, 0, value, 0, 0, 0, value);
+    }
+
+    float radius;
+};
+
+class BoxShape final : public Shape {
+public:
+    explicit BoxShape(const Vec3& half_extents_) : halfExtents(half_extents_) {}
+
+    ShapeType type() const override { return ShapeType::Box; }
+    Mat3 inertia(float mass) const override {
+        const float a = halfExtents.x;
+        const float b = halfExtents.y;
+        const float c = halfExtents.z;
+        return Mat3((mass / 3.0f) * (b * b + c * c), 0, 0,
+                    0, (mass / 3.0f) * (a * a + c * c), 0,
+                    0, 0, (mass / 3.0f) * (a * a + b * b));
+    }
+
+    Vec3 halfExtents;
+};
+
+class PlaneShape final : public Shape {
+public:
+    explicit PlaneShape(const Vec3& normal_) : normal(normal_.normalized()) {}
+
+    ShapeType type() const override { return ShapeType::Plane; }
+    Mat3 inertia(float) const override { return Mat3::zero(); }
+
+    Vec3 normal;
+};

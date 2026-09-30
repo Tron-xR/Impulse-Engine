@@ -83,7 +83,15 @@
 #include <windows.h>
 #include <windowsx.h> // GET_X_LPARAM(), GET_Y_LPARAM()
 #include <tchar.h>
+#ifndef TME_NONCLIENT
+#define TME_NONCLIENT 0x0010
+#endif
+#ifndef GET_XBUTTON_WPARAM
+#define GET_XBUTTON_WPARAM(wParam) HIWORD(wParam)
+#endif
+#ifndef IMGUI_IMPL_WIN32_DISABLE_DWMAPI
 #include <dwmapi.h>
+#endif
 
 // Using XInput for gamepad (will load DLL dynamically)
 #ifndef IMGUI_IMPL_WIN32_DISABLE_GAMEPAD
@@ -796,9 +804,9 @@ static BOOL _IsWindowsVersionOrGreater(WORD major, WORD minor, WORD)
     if (RtlVerifyVersionInfoFn == nullptr)
         return FALSE;
 
-    RTL_OSVERSIONINFOEXW versionInfo = { };
+    OSVERSIONINFOEXW versionInfo = { };
     ULONGLONG conditionMask = 0;
-    versionInfo.dwOSVersionInfoSize = sizeof(RTL_OSVERSIONINFOEXW);
+    versionInfo.dwOSVersionInfoSize = sizeof(OSVERSIONINFOEXW);
     versionInfo.dwMajorVersion = major;
 	versionInfo.dwMinorVersion = minor;
 	VER_SET_CONDITION(conditionMask, VER_MAJORVERSION, VER_GREATER_EQUAL);
@@ -892,7 +900,7 @@ float ImGui_ImplWin32_GetDpiScaleForHwnd(void* hwnd)
 // Transparency related helpers (optional)
 //--------------------------------------------------------------------------------------------------------
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(IMGUI_IMPL_WIN32_DISABLE_DWMAPI)
 #pragma comment(lib, "dwmapi")  // Link with dwmapi.lib. MinGW will require linking with '-ldwmapi'
 #endif
 
@@ -901,6 +909,7 @@ float ImGui_ImplWin32_GetDpiScaleForHwnd(void* hwnd)
 // (the Dwm* functions are Vista era functions but we are borrowing logic from GLFW)
 void ImGui_ImplWin32_EnableAlphaCompositing(void* hwnd)
 {
+#ifndef IMGUI_IMPL_WIN32_DISABLE_DWMAPI
     if (!_IsWindowsVistaOrGreater())
         return;
 
@@ -926,6 +935,9 @@ void ImGui_ImplWin32_EnableAlphaCompositing(void* hwnd)
         bb.dwFlags = DWM_BB_ENABLE;
         ::DwmEnableBlurBehindWindow((HWND)hwnd, &bb);
     }
+#else
+    (void)hwnd;
+#endif
 }
 
 //---------------------------------------------------------------------------------------------------------
