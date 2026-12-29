@@ -20,7 +20,19 @@ jobs:
       - name: Unit tests
         run: ctest --test-dir build -C Release -L unit --output-on-failure
       - name: Scenario tests
-        run: ctest --test-dir build -C Release -L scenario --output-on-failure
+        run: ctest --test-dir build -C Release -L scenario -j 4 --output-on-failure
+
+  linux:
+    name: Linux (GCC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Tests
+        run: ctest --test-dir build -j 4 --output-on-failure
 
   stress:
     name: Scenario stress (150+ bodies)
