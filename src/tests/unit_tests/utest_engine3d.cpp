@@ -1,3 +1,5 @@
+#include "editor/Editor.h"
+#include "editor/Gizmo.h"
 #include "engine/World.h"
 #include "render/OrbitCamera.h"
 
@@ -512,7 +514,87 @@ static void cameraRaysMatchItsView() {
     expect(approx((camera.target - camera.position()).length(), camera.distance, 1e-3f),
            "camera orbits at its distance");
     expect(camera.rayThrough(0, 1, 1.5f).y > to_target.y, "upper screen rays point higher");
+    const Vec3 point = camera.position() + camera.rayThrough(0.3f, -0.6f, 1.5f) * 7.0f;
+    float x = 0.0f, y = 0.0f;
+    expect(camera.project(point, 1.5f, x, y) && approx(x, 0.3f, 1e-3f) && approx(y, -0.6f, 1e-3f),
+           "project is the inverse of rayThrough");
+    expect(!camera.project(camera.position() - camera.forward(), 1.5f, x, y), "points behind are rejected");
     expect(camera.rayThrough(1, 0, 1.5f).dot(camera.right()) > 0.0f, "right screen rays point right");
+}
+
+static void stopRestoresTheScene() {
+    Editor editor;
+    for (size_t id = 0; id < scenarioDefinitions().size(); ++id) {
+        editor.load(id);
+        std::vector<Vec3> start, first_run;
+        for (size_t i = 0; i < editor.world.bodyCount(); ++i) start.push_back(editor.world.body(i)->position);
+        const auto run = [&editor] {
+            editor.play();
+            for (int i = 0; i < 90; ++i) editor.step();
+        };
+        const auto matches = [&editor](const std::vector<Vec3>& expected) {
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const Vec3 p = editor.world.body(i)->position;
+                if (p.x != expected[i].x || p.y != expected[i].y || p.z != expected[i].z) return false;
+            }
+            return true;
+        };
+        run();
+        for (size_t i = 0; i < start.size(); ++i) first_run.push_back(editor.world.body(i)->position);
+        editor.fireBall();
+        editor.selected = editor.world.body(editor.world.bodyCount() - 1);
+        editor.world.setGravity(Vec3(0, 5, 0));
+        for (int i = 0; i < 30; ++i) editor.step();
+        editor.stop();
+        expect(editor.state() == PlayState::Edit, "stop returns to editing");
+        expect(editor.world.bodyCount() == start.size(), "stop removes bodies added while playing");
+        expect(editor.selected == nullptr, "stop drops a selection that no longer exists");
+        expect(matches(start), "stop restores every position");
+        run();
+        expect(matches(first_run), "a second run replays the first exactly");
+    }
+}
+
+static void editorEditsBodies() {
+    Editor editor;
+    editor.newScene();
+    RigidBody& box = editor.create(Preset::Box, Vec3(0, 3, 0));
+    box.name = "Crate";
+    editor.duplicateSelected();
+    expect(editor.world.bodyCount() == 3 && editor.selected != &box, "duplicate adds and selects a copy");
+    expect(Editor::label(*editor.selected, 2) == "Crate", "duplicate keeps the name");
+    const RayHit hit = editor.pick(Vec3(0, 3, 10), Vec3(0, 0, -1));
+    expect(hit.body == &box, "pick finds the body under the ray");
+    expect(!editor.pick(Vec3(0, 10, 9), Vec3(0, -1, 0)), "pick ignores the ground");
+    editor.play();
+    editor.deleteSelected();
+    expect(editor.world.bodyCount() == 3, "bodies cannot be deleted while playing");
+    editor.stop();
+    editor.deleteSelected();
+    expect(editor.world.bodyCount() == 2 && !editor.selected, "delete removes the selected body");
+
+    editor.play();
+    editor.grab(editor.pick(Vec3(0, 3, 10), Vec3(0, 0, -1)));
+    for (int i = 0; i < 240; ++i) editor.step();
+    expect(approx(editor.grabPoint(), editor.grabTarget(), 0.3f), "a grabbed body hangs at the cursor");
+}
+
+static void gizmoMathIsConsistent() {
+    float t = 0.0f;
+    const Vec3 eye(3, 4, 10);
+    const Vec3 on_axis(2.5f, 1, 0);
+    expect(closestOnAxis(eye, (on_axis - eye).normalized(), Vec3(0, 1, 0), Vec3(1, 0, 0), t) && approx(t, 2.5f, 1e-3f),
+           "a ray through the axis finds that point");
+    expect(!closestOnAxis(eye, Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(1, 0, 0), t), "parallel rays are rejected");
+    float from = 0.0f, to = 0.0f;
+    const Vec3 axis(0, 1, 0);
+    const Quat quarter = Quat::fromAxisAngle(axis, 0.5f);
+    const Vec3 arm(1, 0, 0);
+    angleOnPlane(eye, (arm - eye).normalized(), Vec3(0, 0, 0), axis, from);
+    angleOnPlane(eye, (quarter.rotate(arm) - eye).normalized(), Vec3(0, 0, 0), axis, to);
+    expect(approx(to - from, 0.5f, 1e-3f), "plane angle follows a rotation about the axis");
+    const Vec3 euler(0.4f, -1.1f, 2.0f);
+    expect(approx(toEuler(fromEuler(euler)), euler, 1e-3f), "euler angles survive a round trip");
 }
 
 int main() {
@@ -547,6 +629,9 @@ int main() {
     jointsHoldTheirConstraints();
     raycastFindsNearestSurface();
     cameraRaysMatchItsView();
+    stopRestoresTheScene();
+    editorEditsBodies();
+    gizmoMathIsConsistent();
 
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

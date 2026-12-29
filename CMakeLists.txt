@@ -49,7 +49,7 @@ if(BUILD_SANDBOX)
             imgui/imgui_widgets.cpp
             imgui/backends/imgui_impl_win32.cpp
             imgui/backends/imgui_impl_opengl2.cpp)
-        target_include_directories(imgui_runtime PUBLIC imgui imgui/backends)
+        target_include_directories(imgui_runtime SYSTEM PUBLIC imgui imgui/backends)
         if(MINGW)
             target_compile_definitions(imgui_runtime PRIVATE
                 IMGUI_IMPL_WIN32_DISABLE_DWMAPI
@@ -57,8 +57,16 @@ if(BUILD_SANDBOX)
                 IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
         endif()
 
+        add_library(editor_ui STATIC src/editor/EditorUi.cpp src/render/SceneRenderer.cpp)
+        target_link_libraries(editor_ui PRIVATE engine_warnings PUBLIC engine_core imgui_runtime opengl32)
         add_executable(ImpulseSandbox WIN32 src/render/Win32Sandbox.cpp)
-        target_link_libraries(ImpulseSandbox PRIVATE engine_core engine_warnings imgui_runtime opengl32 gdi32 user32)
+        target_link_libraries(ImpulseSandbox PRIVATE editor_ui engine_warnings gdi32 user32)
+        if(BUILD_TESTING)
+            add_executable(impulse_ui_tests src/tests/ui_tests/utest_editor_ui.cpp)
+            target_link_libraries(impulse_ui_tests PRIVATE editor_ui engine_warnings)
+            add_test(NAME unit_editor_ui COMMAND impulse_ui_tests)
+            set_tests_properties(unit_editor_ui PROPERTIES LABELS "unit")
+        endif()
         add_executable(ImpulseSandboxCLI src/sandbox/main.cpp)
         target_link_libraries(ImpulseSandboxCLI PRIVATE engine_core engine_warnings)
     else()

@@ -30,6 +30,16 @@ public:
         distance = std::max(1.5f, std::min(distance * std::pow(0.88f, notches), 80.0f));
     }
 
+    // Inverse of rayThrough; false for points behind the camera.
+    bool project(const Vec3& point, float aspect, float& x, float& y) const {
+        const Vec3 offset = point - position();
+        const float depth = offset.dot(forward());
+        if (depth < 0.05f) return false;
+        x = offset.dot(right()) / (depth * halfFovTangent * aspect);
+        y = offset.dot(up()) / (depth * halfFovTangent);
+        return true;
+    }
+
     // Screen coordinates run from -1 to 1, with y up.
     Vec3 rayThrough(float x, float y, float aspect) const {
         return (forward() + right() * (x * halfFovTangent * aspect) + up() * (y * halfFovTangent)).normalized();

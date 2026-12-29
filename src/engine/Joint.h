@@ -14,6 +14,7 @@ public:
     virtual void prepare() = 0;  // builds masses and re-applies last step's impulse
     virtual void solveVelocity() = 0;
     virtual void solvePosition() = 0;
+    virtual void resetImpulses() = 0;
 
     RigidBody& a;
     RigidBody& b;
@@ -74,6 +75,8 @@ public:
         b.applyPositionImpulse(impulse, rb);
     }
 
+    void resetImpulses() override { impulse_ = Vec3::zero(); }
+
 private:
     Vec3 local_a_, local_b_;
     Vec3 ra_, rb_;
@@ -121,6 +124,11 @@ public:
             if (b.isDynamic()) b.rotateBy(b.invInertiaWorld.transform(correction));
         }
         BallJoint::solvePosition();
+    }
+
+    void resetImpulses() override {
+        BallJoint::resetImpulses();
+        angular_impulse_[0] = angular_impulse_[1] = 0.0f;
     }
 
 private:
@@ -176,6 +184,8 @@ public:
         a.applyPositionImpulse(axis * -impulse, ra);
         b.applyPositionImpulse(axis * impulse, rb);
     }
+
+    void resetImpulses() override { impulse_ = 0.0f; }
 
     float length;
 

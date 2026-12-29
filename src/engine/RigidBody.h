@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 
 inline Mat3 makeBoxInertia(float mass, const Vec3& halfExtents) {
@@ -38,6 +39,7 @@ public:
     Mat3 invInertiaWorld;
 
     std::shared_ptr<Shape> shape;
+    std::string name;  // optional label for tools
     float restitution = 0.2f;
     float friction = 0.5f;
     float attractorStrength = 0.0f;

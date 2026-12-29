@@ -116,6 +116,15 @@ public:
     void wakeAll() {
         for (auto& body : bodies) body->wake();
     }
+    // Forgets contacts and stored impulses. Call after putting bodies back to an
+    // earlier state, so that the simulation replays exactly.
+    void resetSolverState() {
+        contacts_.clear();
+        events_.clear();
+        for (auto& joint : joints_) joint->resetImpulses();
+        globalMaxNormDrift = 0.0f;
+        lastStepTimings_ = StepTimings();
+    }
     size_t sleepingCount() const {
         return static_cast<size_t>(std::count_if(bodies.begin(), bodies.end(),
             [](const auto& body) { return body->isSleeping(); }));
