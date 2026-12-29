@@ -4,7 +4,7 @@ A 3D rigid-body physics engine in C++17, written from scratch. The physics core
 is header-only, has no dependencies, and runs without a window or GPU. A Windows
 editor lets you build scenes, play them, and pull things apart with the mouse.
 
-![The editor with a ring of dominoes](docs/images/editor.png)
+![Dominoes, a wrecking ball, a rope bridge and a spinning paddle running in the editor](docs/images/demo.gif)
 
 | Rope bridge (ball joints) | Wrecking ball (distance joint) | Convex rubble (hulls) |
 | --- | --- | --- |
