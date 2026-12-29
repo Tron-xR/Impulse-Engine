@@ -6,10 +6,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+// Contacts are created slightly before shapes touch, which keeps resting
+// contacts alive from step to step.
+constexpr float speculative_margin = 0.02f;
 
 enum class BroadPhaseMode {
     BruteForce,
@@ -22,6 +25,9 @@ struct BodyPair {
 
     bool operator<(const BodyPair& other) const {
         return first < other.first || (first == other.first && second < other.second);
+    }
+    bool operator==(const BodyPair& other) const {
+        return first == other.first && second == other.second;
     }
 };
 
@@ -53,54 +59,68 @@ struct Bounds {
 
 inline bool boundsFor(const RigidBody& body, Bounds& bounds) {
     if (!body.shape || body.shape->type() == ShapeType::Plane) return false;
-    Vec3 half_size;
-    if (body.shape->type() == ShapeType::Sphere) {
-        const float radius = static_cast<const SphereShape&>(*body.shape).radius;
-        half_size = Vec3(radius, radius, radius);
+    if (const Polyhedron* solid = body.shape->polyhedron()) {
+        const Mat3 rotation = body.orientation.toMat3();
+        bounds.minimum = bounds.maximum = rotation.transform(solid->vertices[0]);
+        for (const Vec3& vertex : solid->vertices) {
+            const Vec3 v = rotation.transform(vertex);
+            bounds.minimum = Vec3(std::min(bounds.minimum.x, v.x), std::min(bounds.minimum.y, v.y),
+                                  std::min(bounds.minimum.z, v.z));
+            bounds.maximum = Vec3(std::max(bounds.maximum.x, v.x), std::max(bounds.maximum.y, v.y),
+                                  std::max(bounds.maximum.z, v.z));
+        }
     } else {
-        const Vec3 extents = static_cast<const BoxShape&>(*body.shape).halfExtents;
-        const Vec3 axis_x = body.orientation.rotate(Vec3(1, 0, 0));
-        const Vec3 axis_y = body.orientation.rotate(Vec3(0, 1, 0));
-        const Vec3 axis_z = body.orientation.rotate(Vec3(0, 0, 1));
-        half_size = Vec3(
-            std::abs(axis_x.x) * extents.x + std::abs(axis_y.x) * extents.y + std::abs(axis_z.x) * extents.z,
-            std::abs(axis_x.y) * extents.x + std::abs(axis_y.y) * extents.y + std::abs(axis_z.y) * extents.z,
-            std::abs(axis_x.z) * extents.x + std::abs(axis_y.z) * extents.y + std::abs(axis_z.z) * extents.z);
+        const float radius = static_cast<const SphereShape&>(*body.shape).radius;
+        bounds.maximum = Vec3(radius, radius, radius);
+        bounds.minimum = -bounds.maximum;
     }
-    bounds.minimum = body.position - half_size;
-    bounds.maximum = body.position + half_size;
+    const Vec3 margin(speculative_margin, speculative_margin, speculative_margin);
+    bounds.minimum += body.position - margin;
+    bounds.maximum += body.position + margin;
     return true;
+}
+
+inline bool overlaps(const Bounds& a, const Bounds& b) {
+    return a.minimum.x <= b.maximum.x && b.minimum.x <= a.maximum.x &&
+           a.minimum.y <= b.maximum.y && b.minimum.y <= a.maximum.y &&
+           a.minimum.z <= b.maximum.z && b.minimum.z <= a.maximum.z;
 }
 
 inline std::vector<BodyPair> candidatePairs(const std::vector<RigidBody*>& bodies,
                                              BroadPhaseMode mode, float cell_size = 1.0f) {
-    std::set<BodyPair> pairs;
+    std::vector<BodyPair> pairs;
     const auto add_pair = [&](size_t first, size_t second) {
-        if (first == second || (bodies[first]->isStatic && bodies[second]->isStatic)) return;
-        if (!bodies[first]->shape || !bodies[second]->shape) return;
+        if (first == second) return;
+        const RigidBody& a = *bodies[first];
+        const RigidBody& b = *bodies[second];
+        if (!a.isDynamic() && !b.isDynamic()) return;
+        if (!a.shape || !b.shape) return;
+        // A broken body must not spread NaN to its neighbours.
+        if (!a.isFinite() || !b.isFinite()) return;
         if (first > second) std::swap(first, second);
-        pairs.insert({first, second});
+        pairs.push_back({first, second});
     };
 
     if (mode == BroadPhaseMode::BruteForce || !(cell_size > 0.0f)) {
         for (size_t first = 0; first < bodies.size(); ++first)
             for (size_t second = first + 1; second < bodies.size(); ++second)
                 add_pair(first, second);
-        return {pairs.begin(), pairs.end()};
+        return pairs;
     }
 
+    std::vector<Bounds> all_bounds(bodies.size());
     std::unordered_map<Cell, std::vector<size_t>, CellHash> grid;
     std::vector<size_t> planes;
     std::vector<size_t> oversized;
     for (size_t index = 0; index < bodies.size(); ++index) {
         const RigidBody& body = *bodies[index];
-        if (!body.shape) continue;
+        if (!body.shape || !body.isFinite()) continue;
         if (body.shape->type() == ShapeType::Plane) {
             planes.push_back(index);
             continue;
         }
 
-        Bounds bounds;
+        Bounds& bounds = all_bounds[index];
         if (!boundsFor(body, bounds)) continue;
         const Vec3 low = bounds.minimum / cell_size;
         const Vec3 high = bounds.maximum / cell_size;
@@ -133,7 +153,8 @@ inline std::vector<BodyPair> candidatePairs(const std::vector<RigidBody*>& bodie
         const std::vector<size_t>& occupants = cell_entry.second;
         for (size_t first = 0; first < occupants.size(); ++first)
             for (size_t second = first + 1; second < occupants.size(); ++second)
-                add_pair(occupants[first], occupants[second]);
+                if (overlaps(all_bounds[occupants[first]], all_bounds[occupants[second]]))
+                    add_pair(occupants[first], occupants[second]);
     }
     for (size_t plane : planes)
         for (size_t index = 0; index < bodies.size(); ++index)
@@ -143,7 +164,10 @@ inline std::vector<BodyPair> candidatePairs(const std::vector<RigidBody*>& bodie
         for (size_t index = 0; index < bodies.size(); ++index)
             add_pair(large, index);
 
-    return {pairs.begin(), pairs.end()};
+    // Hash-map order is unspecified; sorting keeps the simulation deterministic.
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    return pairs;
 }
 
 }

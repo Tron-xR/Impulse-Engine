@@ -3,6 +3,7 @@
 #include "engine/Math3D.h"
 #include "engine/Shape.h"
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -30,6 +31,7 @@ public:
     float mass = 1.0f;
     float invMass = 1.0f;
     bool isStatic = false;
+    bool isKinematic = false;  // moved only by its own velocity, never by contacts
 
     Mat3 inertiaBody;
     Mat3 invInertiaBody;
@@ -39,6 +41,9 @@ public:
     float restitution = 0.2f;
     float friction = 0.5f;
     float attractorStrength = 0.0f;
+    float linearDamping = 0.0f;
+    float angularDamping = 0.0f;
+    bool allowSleep = true;
 
     Vec3 force;
     Vec3 torque;
@@ -52,10 +57,10 @@ public:
 
     void setMassInertia(float mass_, const Mat3& inertiaBody_) {
         mass = mass_;
-        invMass = mass_ > 0.0f ? 1.0f / mass_ : 0.0f;
-        isStatic = invMass == 0.0f;
+        invMass = mass_ > 0.0f && !isKinematic ? 1.0f / mass_ : 0.0f;
+        isStatic = invMass == 0.0f && !isKinematic;
         inertiaBody = inertiaBody_;
-        invInertiaBody = isStatic ? Mat3::zero() : inertiaBody.inverse();
+        invInertiaBody = invMass == 0.0f ? Mat3::zero() : inertiaBody.inverse();
         updateInertiaWorld();
     }
 
@@ -66,6 +71,23 @@ public:
     void setShape(std::shared_ptr<Shape> shape_) {
         shape = std::move(shape_);
         if (shape) setMassInertia(mass, shape->inertia(mass));
+    }
+
+    void setKinematic() {
+        isKinematic = true;
+        setMassInertia(mass, inertiaBody);
+    }
+
+    bool isDynamic() const { return !isStatic && !isKinematic; }
+    float effectiveInvMass() const { return isDynamic() ? invMass : 0.0f; }
+    Mat3 effectiveInvInertia() const { return isDynamic() ? invInertiaWorld : Mat3::zero(); }
+
+    Vec3 toWorld(const Vec3& local) const { return position + orientation.rotate(local); }
+    Vec3 toLocal(const Vec3& world) const {
+        return orientation.conjugate().rotate(world - position);
+    }
+    Vec3 velocityAt(const Vec3& point) const {
+        return linearVelocity + angularVelocity.cross(point - position);
     }
 
     void updateInertiaWorld() {
@@ -80,6 +102,33 @@ public:
 
     void applyForce(const Vec3& f) { force += f; }
     void applyTorque(const Vec3& t) { torque += t; }
+    void applyForceAt(const Vec3& f, const Vec3& point) {
+        force += f;
+        torque += (point - position).cross(f);
+    }
+    // Instant velocity change; `offset` runs from the centre of mass to the point.
+    void applyImpulse(const Vec3& impulse, const Vec3& offset) {
+        if (!isDynamic()) return;
+        linearVelocity += impulse * invMass;
+        angularVelocity += invInertiaWorld.transform(offset.cross(impulse));
+    }
+    // Same as applyImpulse, but moves the body instead of changing its velocity.
+    void applyPositionImpulse(const Vec3& impulse, const Vec3& offset) {
+        if (!isDynamic()) return;
+        position += impulse * invMass;
+        rotateBy(invInertiaWorld.transform(offset.cross(impulse)));
+    }
+    void rotateBy(const Vec3& small_rotation) {
+        const Quat d = Quat(0.0f, small_rotation.x, small_rotation.y, small_rotation.z) * orientation;
+        setOrientation(Quat(orientation.w + 0.5f * d.w, orientation.x + 0.5f * d.x,
+                            orientation.y + 0.5f * d.y, orientation.z + 0.5f * d.z));
+    }
+
+    bool isSleeping() const { return sleeping_; }
+    void wake() {
+        sleeping_ = false;
+        rest_time_ = 0.0f;
+    }
     void clearAccumulators() { force = Vec3::zero(); torque = Vec3::zero(); }
 
     bool isFinite() const {
@@ -88,4 +137,11 @@ public:
                std::isfinite(orientation.w) && std::isfinite(orientation.x) &&
                std::isfinite(orientation.y) && std::isfinite(orientation.z);
     }
+
+private:
+    friend class World;
+    uint32_t id_ = 0;       // unique within its World, survives removals
+    size_t index_ = 0;      // slot in World's body list, refreshed every step
+    float rest_time_ = 0.0f;
+    bool sleeping_ = false;
 };

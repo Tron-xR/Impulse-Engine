@@ -1,14 +1,20 @@
 #pragma once
 
 #include "engine/BroadPhase.h"
+#include "engine/ContactSolver.h"
+#include "engine/Joint.h"
+#include "engine/NarrowPhase.h"
+#include "engine/RayCast.h"
 #include "engine/RigidBody.h"
 
-#include <memory>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <limits>
+#include <cstdint>
+#include <memory>
+#include <numeric>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -28,20 +34,36 @@ struct StepTimings {
     double solverMilliseconds = 0.0;
 };
 
+struct ContactEvent {
+    enum class Type { Begin, End };
+    Type type;
+    RigidBody* a;
+    RigidBody* b;
+};
+
 class World {
 public:
     Vec3 gravity = Vec3(0.0f, -9.81f, 0.0f);
 
     RigidBody* addBody(std::unique_ptr<RigidBody> body) {
         if (!body) return nullptr;
-        RigidBody* result = body.get();
+        body->id_ = ++last_body_id_;
         bodies.push_back(std::move(body));
-        return result;
+        return bodies.back().get();
     }
 
+    // Also removes every joint attached to the body.
     bool removeBody(size_t i) {
         if (i >= bodies.size()) return false;
+        const RigidBody* body = bodies[i].get();
+        const auto involves = [body](const auto& link) { return link.a == body || link.b == body; };
+        joints_.erase(std::remove_if(joints_.begin(), joints_.end(), [body](const auto& joint) {
+            return &joint->a == body || &joint->b == body;
+        }), joints_.end());
+        contacts_.erase(std::remove_if(contacts_.begin(), contacts_.end(), involves), contacts_.end());
+        events_.erase(std::remove_if(events_.begin(), events_.end(), involves), events_.end());
         bodies.erase(bodies.begin() + static_cast<std::ptrdiff_t>(i));
+        wakeAll();
         return true;
     }
 
@@ -49,7 +71,56 @@ public:
     const RigidBody* body(size_t i) const { return i < bodies.size() ? bodies[i].get() : nullptr; }
     size_t bodyCount() const { return bodies.size(); }
 
-    void setGravity(const Vec3& g) { gravity = g; }
+    // Returns null when neither body can move. Both bodies must be in this world.
+    Joint* addJoint(std::unique_ptr<Joint> joint) {
+        if (!joint || (!joint->a.isDynamic() && !joint->b.isDynamic())) return nullptr;
+        joint->a.wake();
+        joint->b.wake();
+        joints_.push_back(std::move(joint));
+        return joints_.back().get();
+    }
+    bool removeJoint(const Joint* joint) {
+        const auto found = std::find_if(joints_.begin(), joints_.end(),
+            [joint](const auto& owned) { return owned.get() == joint; });
+        if (found == joints_.end()) return false;
+        joints_.erase(found);
+        wakeAll();
+        return true;
+    }
+    const std::vector<std::unique_ptr<Joint>>& joints() const { return joints_; }
+
+    // Contacts and begin/end events of the last step. Valid until the next step.
+    const std::vector<ContactConstraint>& contacts() const { return contacts_; }
+    const std::vector<ContactEvent>& contactEvents() const { return events_; }
+
+    // Nearest hit along the ray; `direction` does not need to be normalized.
+    RayHit raycast(const Vec3& origin, const Vec3& direction, float max_distance = 1000.0f) const {
+        RayHit nearest;
+        const Vec3 heading = direction.normalized();
+        if (heading.lengthSq() == 0.0f) return nearest;
+        for (const auto& body : bodies) {
+            float distance = 0.0f;
+            Vec3 normal;
+            if (!raycastBody(*body, origin, heading, max_distance, distance, normal)) continue;
+            max_distance = distance;
+            nearest = {body.get(), origin + heading * distance, normal, distance};
+        }
+        return nearest;
+    }
+
+    void setGravity(const Vec3& g) {
+        gravity = g;
+        wakeAll();
+    }
+    // Call after moving or resizing a static body that others may rest on.
+    void wakeAll() {
+        for (auto& body : bodies) body->wake();
+    }
+    size_t sleepingCount() const {
+        return static_cast<size_t>(std::count_if(bodies.begin(), bodies.end(),
+            [](const auto& body) { return body->isSleeping(); }));
+    }
+
     void setBroadPhaseMode(BroadPhaseMode mode) { broadPhaseMode_ = mode; }
     BroadPhaseMode broadPhaseMode() const { return broadPhaseMode_; }
     const StepTimings& lastStepTimings() const { return lastStepTimings_; }
@@ -58,33 +129,25 @@ public:
     void step(float dt) {
         if (!(dt > 0.0f) || !std::isfinite(dt)) return;
         lastStepTimings_ = StepTimings();
+
         auto phase_start = std::chrono::steady_clock::now();
-        for (auto& body : bodies) {
-            if (body->isStatic) {
-                body->clearAccumulators();
-                continue;
-            }
-
-            Vec3 acceleration = body->force * body->invMass + gravity;
-            for (const auto& source : bodies) {
-                if (source.get() == body.get() || source->attractorStrength <= 0.0f) continue;
-                Vec3 toward_source = source->position - body->position;
-                float distance_sq = toward_source.lengthSq();
-                if (distance_sq > 1e-8f)
-                    acceleration += toward_source *
-                        (source->attractorStrength / (distance_sq * std::sqrt(distance_sq)));
-            }
-            body->linearVelocity += acceleration * dt;
-            body->updateInertiaWorld();
-            body->angularVelocity += body->invInertiaWorld.transform(body->torque) * dt;
-            body->position += body->linearVelocity * dt;
-
-            integrateOrientation(*body, dt);
-            body->clearAccumulators();
-        }
+        integrateVelocities(dt);
         lastStepTimings_.integrationMilliseconds = elapsedMilliseconds(phase_start);
 
-        resolveCollisions();
+        updateContacts();
+
+        phase_start = std::chrono::steady_clock::now();
+        solveVelocities(dt);
+        lastStepTimings_.solverMilliseconds = elapsedMilliseconds(phase_start);
+
+        phase_start = std::chrono::steady_clock::now();
+        integratePositions(dt);
+        lastStepTimings_.integrationMilliseconds += elapsedMilliseconds(phase_start);
+
+        phase_start = std::chrono::steady_clock::now();
+        solvePositions();
+        updateSleep(dt);
+        lastStepTimings_.solverMilliseconds += elapsedMilliseconds(phase_start);
     }
 
     StabilityReport stability() const {
@@ -114,297 +177,195 @@ public:
     float maxNormDrift() const { return globalMaxNormDrift; }
 
 private:
+    static constexpr int velocity_iterations = 10;
+    static constexpr int position_iterations = 4;
+    static constexpr float sleep_linear_speed = 0.05f;
+    static constexpr float sleep_angular_speed = 0.1f;
+    static constexpr float sleep_delay = 0.5f;
+
     static double elapsedMilliseconds(std::chrono::steady_clock::time_point start) {
         return std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
     }
 
-    struct Contact {
-        Contact(RigidBody* body_a, RigidBody* body_b, const Vec3& contact_point,
-                const Vec3& contact_normal, float contact_penetration)
-            : a(body_a), b(body_b), point(contact_point), normal(contact_normal),
-              penetration(contact_penetration) {}
-
-        RigidBody* a;
-        RigidBody* b;
-        Vec3 point;
-        Vec3 normal;
-        float penetration;
-        float normalImpulse = 0.0f;
-        Vec3 tangentImpulse;
-    };
-
-    static Vec3 velocityAt(const RigidBody& body, const Vec3& point) {
-        return body.linearVelocity + body.angularVelocity.cross(point - body.position);
+    static bool isMoving(const RigidBody& body) {
+        return body.linearVelocity.lengthSq() + body.angularVelocity.lengthSq() > 0.0f;
     }
 
-    static void applyImpulse(RigidBody& body, const Vec3& impulse, const Vec3& point) {
-        if (body.isStatic) return;
-        body.linearVelocity += impulse * body.invMass;
-        body.angularVelocity += body.invInertiaWorld.transform((point - body.position).cross(impulse));
+    // Active bodies can start or change a contact; two inactive ones cannot.
+    static bool isActive(const RigidBody& body) {
+        return body.isDynamic() ? !body.isSleeping() : body.isKinematic && isMoving(body);
     }
 
-    static float effectiveInverseMass(const RigidBody& body) {
-        return body.isStatic ? 0.0f : body.invMass;
+    static uint64_t pairKey(const RigidBody& a, const RigidBody& b) {
+        return (static_cast<uint64_t>(std::min(a.id_, b.id_)) << 32) | std::max(a.id_, b.id_);
     }
 
-    void resolveCollisions() {
-        std::vector<Contact> contacts;
+    void integrateVelocities(float dt) {
+        for (auto& body : bodies) {
+            if (body->isDynamic()) {
+                if (body->isSleeping() && (isMoving(*body) || body->force.lengthSq() > 0.0f ||
+                                           body->torque.lengthSq() > 0.0f)) body->wake();
+                if (!body->isSleeping()) {
+                    Vec3 acceleration = body->force * body->invMass + gravity;
+                    for (const auto& source : bodies) {
+                        if (source.get() == body.get() || source->attractorStrength <= 0.0f) continue;
+                        const Vec3 toward_source = source->position - body->position;
+                        const float distance_sq = toward_source.lengthSq();
+                        if (distance_sq > 1e-8f)
+                            acceleration += toward_source *
+                                (source->attractorStrength / (distance_sq * std::sqrt(distance_sq)));
+                    }
+                    body->updateInertiaWorld();
+                    body->linearVelocity += acceleration * dt;
+                    body->angularVelocity += body->invInertiaWorld.transform(body->torque) * dt;
+                    body->linearVelocity *= 1.0f / (1.0f + dt * body->linearDamping);
+                    body->angularVelocity *= 1.0f / (1.0f + dt * body->angularDamping);
+                }
+            }
+            body->clearAccumulators();
+        }
+    }
+
+    void updateContacts() {
+        auto phase_start = std::chrono::steady_clock::now();
         std::vector<RigidBody*> body_pointers;
         body_pointers.reserve(bodies.size());
-        for (auto& body : bodies) body_pointers.push_back(body.get());
-        auto phase_start = std::chrono::steady_clock::now();
-        const std::vector<BodyPair> candidate_pairs = broad_phase_detail::candidatePairs(
-            body_pointers, broadPhaseMode_);
+        for (auto& body : bodies) {
+            body->index_ = body_pointers.size();
+            body_pointers.push_back(body.get());
+        }
+        const std::vector<BodyPair> candidate_pairs =
+            broad_phase_detail::candidatePairs(body_pointers, broadPhaseMode_);
         lastCandidatePairCount_ = candidate_pairs.size();
         lastStepTimings_.broadPhaseMilliseconds = elapsedMilliseconds(phase_start);
 
         phase_start = std::chrono::steady_clock::now();
-        for (const auto& candidate : candidate_pairs) {
-                RigidBody& a = *bodies[candidate.first];
-                RigidBody& b = *bodies[candidate.second];
+        std::vector<uint64_t> unlinked;
+        for (const auto& joint : joints_)
+            if (!joint->collideConnected) unlinked.push_back(pairKey(joint->a, joint->b));
+        std::sort(unlinked.begin(), unlinked.end());
 
-                if (a.shape->type() == ShapeType::Sphere && b.shape->type() == ShapeType::Sphere) {
-                    const float radius_a = static_cast<SphereShape&>(*a.shape).radius;
-                    const float radius_b = static_cast<SphereShape&>(*b.shape).radius;
-                    Vec3 delta = b.position - a.position;
-                    float distance_sq = delta.lengthSq();
-                    float radius_sum = radius_a + radius_b;
-                    if (distance_sq >= radius_sum * radius_sum) continue;
-                    float distance = std::sqrt(distance_sq);
-                    Vec3 normal = distance > 1e-6f ? delta / distance : Vec3(1, 0, 0);
-                    Vec3 point = a.position + normal * (radius_a - 0.5f * (radius_sum - distance));
-                    contacts.push_back({&a, &b, point, normal, radius_sum - distance});
-                } else if (a.shape->type() == ShapeType::Sphere && b.shape->type() == ShapeType::Box) {
-                    addSphereBoxContact(a, b, contacts);
-                } else if (a.shape->type() == ShapeType::Box && b.shape->type() == ShapeType::Sphere) {
-                    addSphereBoxContact(b, a, contacts);
-                } else if (a.shape->type() == ShapeType::Box && b.shape->type() == ShapeType::Box) {
-                    addBoxBoxContact(a, b, contacts);
-                } else if (a.shape->type() == ShapeType::Sphere && b.shape->type() == ShapeType::Plane) {
-                    addSpherePlaneContact(a, b, contacts);
-                } else if (a.shape->type() == ShapeType::Plane && b.shape->type() == ShapeType::Sphere) {
-                    addSpherePlaneContact(b, a, contacts);
-                } else if (a.shape->type() == ShapeType::Box && b.shape->type() == ShapeType::Plane) {
-                    addBoxPlaneContacts(a, b, contacts);
-                } else if (a.shape->type() == ShapeType::Plane && b.shape->type() == ShapeType::Box) {
-                    addBoxPlaneContacts(b, a, contacts);
-                }
+        std::unordered_map<uint64_t, size_t> previous;
+        previous.reserve(contacts_.size());
+        for (size_t i = 0; i < contacts_.size(); ++i)
+            previous.emplace(pairKey(*contacts_[i].a, *contacts_[i].b), i);
+        std::vector<char> kept(contacts_.size(), 0);
+
+        events_.clear();
+        std::vector<ContactConstraint> updated;
+        updated.reserve(contacts_.size());
+        for (const BodyPair& pair : candidate_pairs) {
+            RigidBody& a = *bodies[pair.first];
+            RigidBody& b = *bodies[pair.second];
+            const uint64_t key = pairKey(a, b);
+            const auto old = previous.find(key);
+            const bool known = old != previous.end();
+            if (!isActive(a) && !isActive(b)) {
+                if (!known) continue;
+                updated.push_back(contacts_[old->second]);
+                kept[old->second] = 1;
+                continue;
+            }
+            if (std::binary_search(unlinked.begin(), unlinked.end(), key)) continue;
+            Manifold manifold;
+            if (!collide(a, b, manifold)) continue;
+            ContactConstraint contact(a, b, manifold);
+            if (known) {
+                contact.inherit(contacts_[old->second]);
+                kept[old->second] = 1;
+            }
+            updated.push_back(contact);
         }
+        for (size_t i = 0; i < contacts_.size(); ++i)
+            if (!kept[i] && contacts_[i].touching)
+                events_.push_back({ContactEvent::Type::End, contacts_[i].a, contacts_[i].b});
+        contacts_.swap(updated);
         lastStepTimings_.narrowPhaseMilliseconds = elapsedMilliseconds(phase_start);
+    }
 
-        constexpr int solver_iterations = 8;
-        phase_start = std::chrono::steady_clock::now();
-        for (int iteration = 0; iteration < solver_iterations; ++iteration) {
-          for (Contact& contact : contacts) {
-            RigidBody& a = *contact.a;
-            RigidBody& b = *contact.b;
-            const float inverse_mass_a = effectiveInverseMass(a);
-            const float inverse_mass_b = effectiveInverseMass(b);
-            float inverse_mass_sum = inverse_mass_a + inverse_mass_b;
-            if (inverse_mass_sum <= 0.0f) continue;
-            if (iteration == 0) {
-                const float correction = std::max(contact.penetration - 0.001f, 0.0f) * 0.8f / inverse_mass_sum;
-                int count_a = 0;
-                int count_b = 0;
-                for (const Contact& other : contacts) {
-                    if (other.a == &a || other.b == &a) ++count_a;
-                    if (other.a == &b || other.b == &b) ++count_b;
-                }
-                if (!a.isStatic) a.position -= contact.normal *
-                    (correction * inverse_mass_a / std::max(count_a, 1));
-                if (!b.isStatic) b.position += contact.normal *
-                    (correction * inverse_mass_b / std::max(count_b, 1));
-            }
-
-            Vec3 relative_velocity = velocityAt(b, contact.point) - velocityAt(a, contact.point);
-            float normal_speed = relative_velocity.dot(contact.normal);
-            Vec3 ra = contact.point - a.position;
-            Vec3 rb = contact.point - b.position;
-            Vec3 ra_cross_n = ra.cross(contact.normal);
-            Vec3 rb_cross_n = rb.cross(contact.normal);
-            float denominator = inverse_mass_sum +
-                ra_cross_n.dot(a.invInertiaWorld.transform(ra_cross_n)) +
-                rb_cross_n.dot(b.invInertiaWorld.transform(rb_cross_n));
-            if (normal_speed < 0.0f && denominator > 1e-8f) {
-                const float restitution = std::min(a.restitution, b.restitution);
-                const float proposed_impulse = -(1.0f + restitution) * normal_speed / denominator;
-                const float new_normal_impulse = std::max(0.0f,
-                    contact.normalImpulse + proposed_impulse);
-                const float impulse_delta = new_normal_impulse - contact.normalImpulse;
-                contact.normalImpulse = new_normal_impulse;
-                Vec3 impulse = contact.normal * impulse_delta;
-                applyImpulse(a, -impulse, contact.point);
-                applyImpulse(b, impulse, contact.point);
-            }
-            if (contact.normalImpulse <= 0.0f) continue;
-
-            relative_velocity = velocityAt(b, contact.point) - velocityAt(a, contact.point);
-            Vec3 tangent = relative_velocity - contact.normal * relative_velocity.dot(contact.normal);
-            const float tangent_length = tangent.length();
-            if (tangent_length > 1e-6f) {
-                tangent = tangent / tangent_length;
-                Vec3 ra_cross_t = ra.cross(tangent);
-                Vec3 rb_cross_t = rb.cross(tangent);
-                float tangent_denominator = inverse_mass_sum +
-                    ra_cross_t.dot(a.invInertiaWorld.transform(ra_cross_t)) +
-                    rb_cross_t.dot(b.invInertiaWorld.transform(rb_cross_t));
-                if (tangent_denominator > 1e-8f) {
-                    float coefficient = std::sqrt(std::max(0.0f, a.friction * b.friction));
-                    Vec3 proposed_tangent_impulse = contact.tangentImpulse +
-                        tangent * (-relative_velocity.dot(tangent) / tangent_denominator);
-                    const float max_friction_impulse = coefficient * contact.normalImpulse;
-                    const float proposed_length = proposed_tangent_impulse.length();
-                    if (proposed_length > max_friction_impulse)
-                        proposed_tangent_impulse = proposed_tangent_impulse *
-                            (max_friction_impulse / proposed_length);
-                    Vec3 tangent_impulse_delta = proposed_tangent_impulse - contact.tangentImpulse;
-                    contact.tangentImpulse = proposed_tangent_impulse;
-                    applyImpulse(a, -tangent_impulse_delta, contact.point);
-                    applyImpulse(b, tangent_impulse_delta, contact.point);
-                }
-            }
-          }
+    void solveVelocities(float dt) {
+        active_contacts_.clear();
+        for (ContactConstraint& contact : contacts_) {
+            if (!isActive(*contact.a) && !isActive(*contact.b)) continue;
+            if (contact.a->isSleeping()) contact.a->wake();
+            if (contact.b->isSleeping()) contact.b->wake();
+            active_contacts_.push_back(&contact);
         }
-        lastStepTimings_.solverMilliseconds = elapsedMilliseconds(phase_start);
-    }
+        active_joints_.clear();
+        for (auto& joint : joints_) {
+            if (!isActive(joint->a) && !isActive(joint->b)) continue;
+            if (joint->a.isSleeping()) joint->a.wake();
+            if (joint->b.isSleeping()) joint->b.wake();
+            active_joints_.push_back(joint.get());
+        }
 
-    static void addSpherePlaneContact(RigidBody& sphere, RigidBody& plane,
-                                      std::vector<Contact>& contacts) {
-        const float radius = static_cast<SphereShape&>(*sphere.shape).radius;
-        Vec3 normal = static_cast<PlaneShape&>(*plane.shape).normal;
-        float distance = (sphere.position - plane.position).dot(normal);
-        float penetration = radius - distance;
-        if (penetration <= 0.0f) return;
-        Vec3 point = sphere.position - normal * radius;
-        contacts.push_back({&sphere, &plane, point, -normal, penetration});
-    }
-
-    static Vec3 boxAxes(const RigidBody& box, int axis) {
-        return box.orientation.rotate(axis == 0 ? Vec3(1, 0, 0) :
-                                     axis == 1 ? Vec3(0, 1, 0) : Vec3(0, 0, 1));
-    }
-
-    static void addBoxPlaneContacts(RigidBody& box, RigidBody& plane,
-                                    std::vector<Contact>& contacts) {
-        const Vec3 extents = static_cast<BoxShape&>(*box.shape).halfExtents;
-        const Vec3 normal = static_cast<PlaneShape&>(*plane.shape).normal;
-        for (int x_sign : {-1, 1}) {
-            for (int y_sign : {-1, 1}) {
-                for (int z_sign : {-1, 1}) {
-                    Vec3 local_vertex(extents.x * x_sign, extents.y * y_sign,
-                                      extents.z * z_sign);
-                    Vec3 world_vertex = box.position + box.orientation.rotate(local_vertex);
-                    float distance = (world_vertex - plane.position).dot(normal);
-                    if (distance >= 0.0f) continue;
-                    Vec3 point = world_vertex - normal * distance;
-                    contacts.push_back({&box, &plane, point, -normal, -distance});
-                }
-            }
+        for (ContactConstraint* contact : active_contacts_) contact->prepare();
+        for (Joint* joint : active_joints_) joint->prepare();
+        for (ContactConstraint* contact : active_contacts_) contact->warmStart();
+        for (int i = 0; i < velocity_iterations; ++i) {
+            for (Joint* joint : active_joints_) joint->solveVelocity();
+            for (ContactConstraint* contact : active_contacts_) contact->solveVelocity(1.0f / dt);
+            // One fixed sweep direction is biased and makes tall stacks sway forever.
+            std::reverse(active_contacts_.begin(), active_contacts_.end());
+        }
+        for (ContactConstraint* contact : active_contacts_) {
+            contact->applyRestitution();
+            const bool loaded = contact->isLoaded();
+            if (loaded != contact->touching)
+                events_.push_back({loaded ? ContactEvent::Type::Begin : ContactEvent::Type::End,
+                                   contact->a, contact->b});
+            contact->touching = loaded;
         }
     }
 
-    static float boxProjectionRadius(const RigidBody& box, const Vec3& axis) {
-        const Vec3 extents = static_cast<BoxShape&>(*box.shape).halfExtents;
-        return extents.x * std::abs(boxAxes(box, 0).dot(axis)) +
-               extents.y * std::abs(boxAxes(box, 1).dot(axis)) +
-               extents.z * std::abs(boxAxes(box, 2).dot(axis));
+    void integratePositions(float dt) {
+        for (auto& body : bodies) {
+            if (body->isStatic || body->isSleeping()) continue;
+            body->position += body->linearVelocity * dt;
+            integrateOrientation(*body, dt);
+        }
     }
 
-    static void addSphereBoxContact(RigidBody& sphere, RigidBody& box,
-                                    std::vector<Contact>& contacts) {
-        const float radius = static_cast<SphereShape&>(*sphere.shape).radius;
-        const Vec3 extents = static_cast<BoxShape&>(*box.shape).halfExtents;
-        const Vec3 local_center = box.orientation.conjugate().rotate(sphere.position - box.position);
-        const Vec3 closest(std::max(-extents.x, std::min(local_center.x, extents.x)),
-                           std::max(-extents.y, std::min(local_center.y, extents.y)),
-                           std::max(-extents.z, std::min(local_center.z, extents.z)));
-        Vec3 toward_box_local = closest - local_center;
-        float distance_sq = toward_box_local.lengthSq();
-        float penetration = radius - std::sqrt(distance_sq);
-        if (distance_sq < 1e-12f) {
-            const Vec3 face_distance(extents.x - std::abs(local_center.x),
-                                     extents.y - std::abs(local_center.y),
-                                     extents.z - std::abs(local_center.z));
-            if (face_distance.x <= face_distance.y && face_distance.x <= face_distance.z) {
-                toward_box_local = Vec3(local_center.x >= 0 ? -1.0f : 1.0f, 0, 0);
-                penetration = radius + face_distance.x;
-            } else if (face_distance.y <= face_distance.z) {
-                toward_box_local = Vec3(0, local_center.y >= 0 ? -1.0f : 1.0f, 0);
-                penetration = radius + face_distance.y;
-            } else {
-                toward_box_local = Vec3(0, 0, local_center.z >= 0 ? -1.0f : 1.0f);
-                penetration = radius + face_distance.z;
-            }
+    void solvePositions() {
+        for (int i = 0; i < position_iterations; ++i) {
+            for (Joint* joint : active_joints_) joint->solvePosition();
+            for (ContactConstraint* contact : active_contacts_) contact->solvePosition();
         }
-        if (penetration <= 0.0f) return;
-        Vec3 normal = box.orientation.rotate(toward_box_local.normalized());
-        Vec3 point = box.position + box.orientation.rotate(closest);
-        contacts.push_back({&sphere, &box, point, normal, penetration});
     }
 
-    static void addBoxBoxContact(RigidBody& a, RigidBody& b,
-                                 std::vector<Contact>& contacts) {
-        const Vec3 delta = b.position - a.position;
-        float min_penetration = std::numeric_limits<float>::max();
-        Vec3 best_axis;
-        for (int axis_index = 0; axis_index < 6; ++axis_index) {
-                Vec3 axis = axis_index < 3 ? boxAxes(a, axis_index) : boxAxes(b, axis_index - 3);
-                float overlap = boxProjectionRadius(a, axis) + boxProjectionRadius(b, axis) -
-                                std::abs(delta.dot(axis));
-                if (overlap <= 0.0f) return;
-                if (overlap < min_penetration) {
-                    min_penetration = overlap;
-                    best_axis = axis;
-                }
-        }
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                Vec3 axis = boxAxes(a, i).cross(boxAxes(b, j));
-                float axis_length = axis.length();
-                if (axis_length < 1e-6f) continue;
-                axis = axis / axis_length;
-                float overlap = boxProjectionRadius(a, axis) + boxProjectionRadius(b, axis) -
-                                std::abs(delta.dot(axis));
-                if (overlap <= 0.0f) return;
-                if (overlap < min_penetration) {
-                    min_penetration = overlap;
-                    best_axis = axis;
-                }
-            }
-        }
-        if (delta.dot(best_axis) < 0.0f) best_axis = -best_axis;
-        const size_t first_contact = contacts.size();
-        const auto add_vertex_if_inside = [&](const RigidBody& target, const Vec3& vertex) {
-            const Vec3 local = target.orientation.conjugate().rotate(vertex - target.position);
-            const Vec3 extents = static_cast<BoxShape&>(*target.shape).halfExtents;
-            constexpr float tolerance = 1e-4f;
-            if (std::abs(local.x) > extents.x + tolerance ||
-                std::abs(local.y) > extents.y + tolerance ||
-                std::abs(local.z) > extents.z + tolerance) return;
-            for (size_t index = first_contact; index < contacts.size(); ++index) {
-                if ((contacts[index].point - vertex).lengthSq() < tolerance * tolerance) return;
-            }
-            contacts.push_back({&a, &b, vertex, best_axis, min_penetration});
+    // Bodies linked by contacts or joints form an island and fall asleep together.
+    void updateSleep(float dt) {
+        std::vector<size_t> parent(bodies.size());
+        std::iota(parent.begin(), parent.end(), size_t{0});
+        const auto root = [&parent](size_t i) {
+            while (parent[i] != i) i = parent[i] = parent[parent[i]];
+            return i;
         };
-        const auto add_vertices = [&](const RigidBody& source, const RigidBody& target) {
-            const Vec3 extents = static_cast<BoxShape&>(*source.shape).halfExtents;
-            for (int x_sign : {-1, 1})
-                for (int y_sign : {-1, 1})
-                    for (int z_sign : {-1, 1}) {
-                        Vec3 local(extents.x * x_sign, extents.y * y_sign, extents.z * z_sign);
-                        add_vertex_if_inside(target,
-                            source.position + source.orientation.rotate(local));
-                    }
+        for (auto& body : bodies) {
+            const bool slow =
+                body->linearVelocity.lengthSq() < sleep_linear_speed * sleep_linear_speed &&
+                body->angularVelocity.lengthSq() < sleep_angular_speed * sleep_angular_speed;
+            body->rest_time_ = slow && body->allowSleep ? body->rest_time_ + dt : 0.0f;
+        }
+        const auto link = [&](RigidBody& a, RigidBody& b) {
+            if (a.isDynamic() && b.isDynamic()) parent[root(a.index_)] = root(b.index_);
+            else if (a.isKinematic && isMoving(a)) b.rest_time_ = 0.0f;
+            else if (b.isKinematic && isMoving(b)) a.rest_time_ = 0.0f;
         };
-        add_vertices(a, b);
-        add_vertices(b, a);
-        if (contacts.size() == first_contact) {
-            contacts.push_back({&a, &b, (a.position + b.position) * 0.5f,
-                                best_axis, min_penetration});
-        } else if (contacts.size() - first_contact > 4) {
-            contacts.erase(contacts.begin() + static_cast<std::ptrdiff_t>(first_contact + 4),
-                           contacts.end());
+        for (ContactConstraint* contact : active_contacts_) link(*contact->a, *contact->b);
+        for (Joint* joint : active_joints_) link(joint->a, joint->b);
+
+        std::vector<float> island_rest(bodies.size(), sleep_delay);
+        for (size_t i = 0; i < bodies.size(); ++i)
+            if (bodies[i]->isDynamic())
+                island_rest[root(i)] = std::min(island_rest[root(i)], bodies[i]->rest_time_);
+        for (size_t i = 0; i < bodies.size(); ++i) {
+            RigidBody& body = *bodies[i];
+            if (!body.isDynamic() || body.isSleeping() || island_rest[root(i)] < sleep_delay) continue;
+            body.sleeping_ = true;
+            body.linearVelocity = Vec3::zero();
+            body.angularVelocity = Vec3::zero();
         }
     }
 
@@ -430,6 +391,12 @@ private:
     }
 
     std::vector<std::unique_ptr<RigidBody>> bodies;
+    std::vector<std::unique_ptr<Joint>> joints_;
+    std::vector<ContactConstraint> contacts_;
+    std::vector<ContactConstraint*> active_contacts_;
+    std::vector<Joint*> active_joints_;
+    std::vector<ContactEvent> events_;
+    uint32_t last_body_id_ = 0;
     float globalMaxNormDrift = 0.0f;
     StepTimings lastStepTimings_;
     size_t lastCandidatePairCount_ = 0;

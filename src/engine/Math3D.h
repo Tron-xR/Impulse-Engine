@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cfloat>
 #include <cmath>
 
 struct Vec3 {
@@ -80,12 +81,31 @@ public:
         return r;
     }
 
+    Mat3 operator+(const Mat3& o) const {
+        Mat3 r;
+        for (int i = 0; i < 9; ++i) r.m[i] = m[i] + o.m[i];
+        return r;
+    }
+
+    Mat3 operator*(float s) const {
+        Mat3 r;
+        for (int i = 0; i < 9; ++i) r.m[i] = m[i] * s;
+        return r;
+    }
+
+    // Cross-product matrix: skew(a).transform(b) == a.cross(b).
+    static Mat3 skew(const Vec3& v) {
+        return Mat3(0, -v.z, v.y, v.z, 0, -v.x, -v.y, v.x, 0);
+    }
+
+    // Singular matrices return identity.
     Mat3 inverse() const {
         float a = m[0], b = m[1], c = m[2];
         float d = m[3], e = m[4], f = m[5];
         float g = m[6], h = m[7], i = m[8];
         float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-        if (std::abs(det) < 1e-12f) return identity();
+        // Small bodies have tiny but valid determinants (inertia cubed).
+        if (!(std::abs(det) > FLT_MIN)) return identity();
         float inv = 1.0f / det;
         return Mat3(
             (e * i - f * h) * inv, (c * h - b * i) * inv, (b * f - c * e) * inv,
@@ -153,3 +173,10 @@ public:
             2.0f * (x * z - w * y), 2.0f * (y * z + w * x), 1.0f - 2.0f * (x * x + y * y));
     }
 };
+
+// Two unit vectors that complete `normal` to an orthonormal basis.
+inline void makeTangents(const Vec3& normal, Vec3& first, Vec3& second) {
+    const Vec3 helper = std::abs(normal.x) < 0.57735f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
+    first = normal.cross(helper).normalized();
+    second = normal.cross(first);
+}

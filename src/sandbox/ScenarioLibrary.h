@@ -19,7 +19,12 @@ enum class ScenarioId {
     HighRestitutionChaos,
     TumblingBoxes,
     MixedShapesMosaic,
-    ExplosionImpulse
+    ExplosionImpulse,
+    ConvexRubble,
+    RopeBridge,
+    WreckingBall,
+    Dominoes,
+    SpinningPaddle
 };
 
 struct ScenarioDefinition {
@@ -39,7 +44,12 @@ inline const std::vector<ScenarioDefinition>& scenarioDefinitions() {
         {ScenarioId::HighRestitutionChaos, "High-Restitution Chaos"},
         {ScenarioId::TumblingBoxes, "Tumbling Boxes"},
         {ScenarioId::MixedShapesMosaic, "Mixed Shapes Mosaic"},
-        {ScenarioId::ExplosionImpulse, "Explosion / Impulse Burst"}
+        {ScenarioId::ExplosionImpulse, "Explosion / Impulse Burst"},
+        {ScenarioId::ConvexRubble, "Convex Rubble"},
+        {ScenarioId::RopeBridge, "Rope Bridge"},
+        {ScenarioId::WreckingBall, "Wrecking Ball"},
+        {ScenarioId::Dominoes, "Dominoes"},
+        {ScenarioId::SpinningPaddle, "Spinning Paddle"}
     };
     return definitions;
 }
@@ -54,6 +64,7 @@ inline RigidBody& addSphere(World& world, const Vec3& position, float radius = 0
     body->setMassInertia(mass, body->shape->inertia(mass));
     body->restitution = restitution;
     body->friction = friction;
+    body->angularDamping = 0.3f;  // stands in for rolling resistance
     return *world.addBody(std::move(body));
 }
 
@@ -65,6 +76,23 @@ inline RigidBody& addBox(World& world, const Vec3& position, const Vec3& half_ex
     body->setMassInertia(mass, body->shape->inertia(mass));
     body->restitution = restitution;
     body->friction = friction;
+    return *world.addBody(std::move(body));
+}
+
+// Irregular rock: points on a golden-angle spiral with a repeatable wobble.
+inline RigidBody& addRock(World& world, const Vec3& position, float size, int seed) {
+    std::vector<Vec3> points;
+    for (int i = 0; i < 14; ++i) {
+        const float y = 1.0f - 2.0f * (i + 0.5f) / 14.0f;
+        const float ring = std::sqrt(1.0f - y * y);
+        const float angle = i * 2.39996323f + seed;
+        const float reach = size * (0.8f + 0.2f * std::sin(seed * 7.0f + i * 3.0f));
+        points.push_back(Vec3(ring * std::cos(angle), y * 0.8f, ring * std::sin(angle)) * reach);
+    }
+    auto body = std::make_unique<RigidBody>(position);
+    body->setShape(std::make_shared<ConvexHullShape>(points));
+    body->friction = 0.7f;
+    body->restitution = 0.05f;
     return *world.addBody(std::move(body));
 }
 
@@ -180,5 +208,63 @@ inline void loadScenario(World& world, ScenarioId id) {
             body.linearVelocity = radial.normalized() * 8.0f;
         }
         break;
+    case ScenarioId::ConvexRubble:
+        addContainer(world, 4.0f, 2.0f);
+        for (int index = 0; index < 60; ++index)
+            addRock(world, Vec3((index % 5 - 2) * 1.2f, 1.0f + (index / 25) * 1.4f,
+                                (index / 5 % 5 - 2) * 1.2f), 0.45f + (index % 3) * 0.08f, index);
+        break;
+    case ScenarioId::RopeBridge: {
+        addGround(world);
+        constexpr int planks = 12;
+        RigidBody& left = addBox(world, Vec3(-5.5f, 1.5f, 0), Vec3(1, 1.5f, 1.2f), 0.0f);
+        RigidBody& right = addBox(world, Vec3(5.5f, 1.5f, 0), Vec3(1, 1.5f, 1.2f), 0.0f);
+        RigidBody* previous = &left;
+        for (int index = 0; index <= planks; ++index) {
+            const float edge_x = -4.5f + index * 0.75f;
+            RigidBody& next = index == planks ? right :
+                addBox(world, Vec3(edge_x + 0.375f, 2.9f, 0), Vec3(0.34f, 0.08f, 1.0f), 2.0f);
+            for (float side : {-0.9f, 0.9f})
+                world.addJoint(std::make_unique<BallJoint>(*previous, next, Vec3(edge_x, 2.9f, side)));
+            previous = &next;
+        }
+        for (int index = 0; index < 5; ++index)
+            addBox(world, Vec3(-2.0f + index, 4.0f + index * 0.5f, 0), Vec3(0.3f, 0.3f, 0.3f));
+        break;
+    }
+    case ScenarioId::WreckingBall: {
+        addGround(world);
+        for (int row = 0; row < 6; ++row)
+            for (int column = 0; column < 5; ++column)
+                addBox(world, Vec3(0, 0.4f + row * 0.8f, (column - 2) * 0.82f), Vec3(0.4f, 0.4f, 0.4f));
+        RigidBody& hook = addBox(world, Vec3(-1.5f, 9, 0), Vec3(0.3f, 0.3f, 0.3f), 0.0f);
+        RigidBody& ball = addSphere(world, Vec3(-8.0f, 6.0f, 0), 0.8f, 15.0f);
+        world.addJoint(std::make_unique<DistanceJoint>(hook, ball, hook.position, ball.position));
+        break;
+    }
+    case ScenarioId::Dominoes:
+        addGround(world);
+        for (int index = 0; index < 30; ++index) {
+            const float angle = index * 0.18f;
+            RigidBody& domino = addBox(world, Vec3(4.5f * std::cos(angle), 0.75f, 4.5f * std::sin(angle)),
+                Vec3(0.35f, 0.75f, 0.09f), 1.0f, Quat::fromAxisAngle(Vec3(0, 1, 0), -angle));
+            domino.friction = 0.4f;
+            if (index == 0) domino.angularVelocity = Vec3(2.5f, 0, 0);
+        }
+        break;
+    case ScenarioId::SpinningPaddle: {
+        addContainer(world, 4.0f, 2.0f);
+        RigidBody& paddle = addBox(world, Vec3(0, 0.6f, 0), Vec3(3.0f, 0.4f, 0.15f));
+        paddle.setKinematic();
+        paddle.angularVelocity = Vec3(0, 1.5f, 0);
+        for (int index = 0; index < 48; ++index) {
+            const Vec3 position((index % 6 - 2.5f) * 0.9f, 1.6f + (index / 24) * 0.8f,
+                                (index / 6 % 4 - 1.5f) * 0.9f);
+            if (index % 3 == 0) addRock(world, position, 0.35f, index);
+            else if (index % 3 == 1) addSphere(world, position, 0.3f);
+            else addBox(world, position, Vec3(0.25f, 0.25f, 0.25f));
+        }
+        break;
+    }
     }
 }
