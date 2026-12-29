@@ -20,22 +20,37 @@ flowchart TD
 Velocities are solved before bodies move, so an approaching body is stopped at
 the surface instead of being pushed back out afterwards.
 
-## One sandbox frame
+## One editor frame
 
 ```mermaid
 flowchart LR
-    A[Window messages] --> B[Panel and mouse input] --> C[Zero or more fixed steps] --> D[Draw world] --> E[Draw panel] --> F[Swap buffers]
+    A[Window messages] --> B[Zero or more fixed steps] --> C[Build panels, handle input] --> D[Draw panels, scene inside Viewport] --> E[Swap buffers]
 ```
 
 Rendering runs at any rate while physics always steps by 1/120 s:
 
 ```cpp
-accumulator = std::min(accumulator + frame_time, 0.25f);  // drop time after a long stall
+accumulator = std::min(accumulator + frame_time * time_scale, 0.1f);  // drop time after a long stall
 for (; accumulator >= fixed_step; accumulator -= fixed_step) world.step(fixed_step);
 ```
 
 Dragging a body applies a damped spring force at the grabbed point before each
 step, so dragged bodies still collide with everything.
+
+## Editor states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Edit
+    Edit --> Playing: play (take snapshot)
+    Edit --> Paused: step (take snapshot)
+    Playing --> Paused: pause
+    Paused --> Playing: play
+    Playing --> Edit: stop (restore snapshot)
+    Paused --> Edit: stop (restore snapshot)
+```
+
+Gizmos work in Edit. In Playing, dragging a body pulls it with a spring instead.
 
 ## Life of a contact
 

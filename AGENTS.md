@@ -8,10 +8,13 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) for modules and invariants and
 - `src/engine/`: header-only physics core. **Zero rendering dependencies; it must
   build and run headlessly.** This boundary is what lets the tests run without a
   GPU and is not to be violated for convenience.
-- `src/render/`: Win32 + OpenGL sandbox window and the orbit camera.
+- `src/editor/`: `Editor.h` holds state and logic without UI code, `EditorUi` the
+  ImGui panels.
+- `src/render/`: Win32 window, OpenGL scene renderer and orbit camera.
 - `src/sandbox/`: scenario library and command-line runner.
 - `src/tests/`: unit, scenario and stress tests.
-- `imgui/`, `glad/`: third-party code. Do not edit.
+- `imgui/`, `glad/`: third-party code. Do not edit. `imgui/` is 1.91.8, docking
+  branch, with a small MinGW patch in `backends/imgui_impl_win32.cpp`.
 
 ## Build and Test
 
@@ -86,7 +89,7 @@ Take the matching role for a task. Review your own change as the Reviewer last.
 | --- | --- | --- |
 | Solver | `World.h`, `ContactSolver.h`, `Joint.h` | Tall stack still sleeps, pendulum keeps its energy |
 | Collision | `Polyhedron.h`, `NarrowPhase.h`, `BroadPhase.h`, `RayCast.h` | Normal goes from a to b, grid equals brute force |
-| Rendering | `src/render/` | Screenshot of at least two scenarios |
+| Editor | `src/editor/`, `src/render/` | `utest_editor_ui` covers the interaction, screenshots in edit and play mode |
 | Performance | Any | Per-phase timings before and after, same scenario and machine |
 | Reviewer | The whole diff | Rules in this file, missing tests, code that can be deleted |
 

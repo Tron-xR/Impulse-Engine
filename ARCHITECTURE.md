@@ -4,10 +4,15 @@
 
 ```mermaid
 flowchart TD
-    Render["src/render: window, OpenGL, camera"] --> Sandbox
+    App["src/render/Win32Sandbox.cpp: window and main loop"] --> Ui
+    Ui["src/editor/EditorUi: panels"] --> Editor["src/editor/Editor.h: editor state"]
+    Ui --> Render["src/render/SceneRenderer: OpenGL"]
+    Editor --> Sandbox
+    Render --> Engine
     CLI["src/sandbox/main.cpp: command line"] --> Sandbox
     Tests["src/tests"] --> Sandbox
     Tests --> Engine
+    Tests --> Ui
     Sandbox["src/sandbox/ScenarioLibrary.h"] --> Engine["src/engine: physics core"]
 ```
 
@@ -28,6 +33,24 @@ other folders, which is what lets every test run without a GPU.
 | `Joint.h` | `BallJoint`, `HingeJoint`, `DistanceJoint` |
 | `RayCast.h` | Ray against one body |
 | `World.h` | Owns everything, runs the step, sleeping, events |
+
+## Editor modules
+
+| File | Responsibility |
+| --- | --- |
+| `editor/Editor.h` | Play state, snapshot, selection, picking, create and delete. No UI code |
+| `editor/Gizmo.h` | Mouse-ray maths for the move and rotate handles |
+| `editor/EditorUi.*` | Dockable panels, theme and input |
+| `render/OrbitCamera.h` | Camera maths |
+| `render/SceneRenderer.*` | Draws a world into a rectangle and restores OpenGL state |
+| `render/Win32Sandbox.cpp` | Window, OpenGL context, main loop, command-line options |
+
+Leaving Edit copies every body. Stop writes the copies back, removes bodies added
+since, and clears stored impulses so the next run is identical. Joints are not part
+of the copy, which is why bodies cannot be deleted while playing.
+
+The scene is drawn by a callback inside the Viewport panel's draw list, so other
+panels can float over it.
 
 ## Ownership
 

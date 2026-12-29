@@ -2,9 +2,9 @@
 
 A 3D rigid-body physics engine in C++17, written from scratch. The physics core
 is header-only, has no dependencies, and runs without a window or GPU. A Windows
-sandbox shows it in 3D and lets you grab, throw and shoot at things.
+editor lets you build scenes, play them, and pull things apart with the mouse.
 
-![Dominoes toppling around a ring](docs/images/dominoes.png)
+![The editor with a ring of dominoes](docs/images/editor.png)
 
 | Rope bridge (ball joints) | Wrecking ball (distance joint) | Convex rubble (hulls) |
 | --- | --- | --- |
@@ -69,20 +69,35 @@ target_link_libraries(my_game PRIVATE engine_core)
 Step with a fixed time step; 1/120 s is what the tests use. [FLOW.md](FLOW.md)
 shows the usual accumulator loop.
 
-## Sandbox (Windows)
+## Editor (Windows)
 
 Run `build/Release/ImpulseSandbox.exe`.
 
+- **Play, pause, step, stop.** Stop puts the scene back exactly as it was before
+  you pressed play.
+- **Hierarchy:** search, select, duplicate and delete bodies.
+- **Properties:** transform, shape, body type, mass, velocity and surface.
+- **World:** gravity, broad phase and stability.
+- **Scenarios:** 16 ready-made scenes.
+- **Profiler:** time spent in each phase of every step.
+
+Panels can be dragged, docked and closed. **Window > Reset layout** restores them.
+
 | Input | Action |
 | --- | --- |
-| Left drag | Grab and pull a body |
+| Click | Select a body |
+| Left drag on an arrow or ring | Move or rotate; hold Ctrl to snap |
+| Left drag while playing | Pull a body |
 | Right drag / middle drag / wheel | Orbit / pan / zoom |
-| F | Fire a heavy ball |
-| Space, `.` | Pause, single step |
-| R, Tab | Reset, next scenario |
+| Q, W, E | Select, move, rotate tool |
+| Space, `.`, Shift+Space | Play or pause, step, stop |
+| F, Home | Focus the selection, show the whole scene |
+| B | Fire a ball |
+| Ctrl+D, Delete | Duplicate, delete |
 
-The panel switches between 16 scenarios, changes gravity, and shows contacts,
-bounding boxes and timings. For an automated screenshot:
+Bodies can only be deleted while stopped.
+
+For an automated screenshot:
 
 ```bash
 ImpulseSandbox.exe --scenario 14 --frames 110 --screenshot dominoes.bmp
@@ -102,6 +117,7 @@ ImpulseSandboxCLI --scenario 3 --steps 1200 --broad-phase brute
 - No concave meshes, capsules or compound shapes.
 - Gyroscopic torque is ignored, so a spinning asymmetric body does not wobble.
 - Single-threaded.
+- The editor cannot save scenes.
 
 ## Documentation
 
@@ -109,6 +125,6 @@ ImpulseSandboxCLI --scenario 3 --steps 1200 --broad-phase brute
 - [FLOW.md](FLOW.md): what happens in a step, a frame and a contact's life
 - [AGENTS.md](AGENTS.md): rules and tools for coding agents working here
 
-The sandbox UI uses [Dear ImGui](imgui/LICENSE.txt) (MIT), included in `imgui/`.
+The editor uses [Dear ImGui](imgui/LICENSE.txt) (MIT), included in `imgui/`.
 
 Created by [Tron-xR](https://github.com/Tron-xR).
