@@ -374,3 +374,7 @@ FodyWeavers.xsd
 
 # ImGui auto-generated preferences
 imgui.ini
+
+# Local agent tool indexes
+.codegraph/
+graphify-out/

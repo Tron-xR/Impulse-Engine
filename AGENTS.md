@@ -1,59 +1,38 @@
 # Repository Guidelines
 
-## Developers vs. Users
+Read [ARCHITECTURE.md](ARCHITECTURE.md) for modules and invariants and
+[FLOW.md](FLOW.md) for the order of a step before changing `src/engine`.
 
-Solo/portfolio project. `Developer` mode: modifying the engine itself
-(`src/engine`, `src/render`, `src/sandbox`, `src/tests`) and its docs.
-`User` mode: consuming Impulse Engine as a library from an external
-project — no `template_project/` exists yet; don't build one before the
-core engine (see Roadmap) is stable.
+## Project Structure
 
-## Project Structure & Module Organization
+- `src/engine/`: header-only physics core. **Zero rendering dependencies; it must
+  build and run headlessly.** This boundary is what lets the tests run without a
+  GPU and is not to be violated for convenience.
+- `src/render/`: Win32 + OpenGL sandbox window and the orbit camera.
+- `src/sandbox/`: scenario library and command-line runner.
+- `src/tests/`: unit, scenario and stress tests.
+- `imgui/`, `glad/`: third-party code. Do not edit.
 
-- `src/engine/` — physics core: `RigidBody` (position, quaternion
-  orientation, linear/angular velocity, mass, body-frame inertia tensor),
-  `Shape` (`SphereShape`, `BoxShape`, `ConvexHullShape`), collision
-  (`broadphase/`, `narrowphase/`), the impulse solver, and `World`.
-  **Zero rendering dependencies — must build and run headlessly.**
-- `src/render/` — OpenGL renderer: shape drawing, free-fly camera, debug
-  overlay (AABBs, contact points/normals, angular-velocity vectors).
-- `src/sandbox/` — application: window/context, ImGui panels, scenario
-  library (`docs/03_USER_FLOW.md` §3).
-- `src/diagnostics/` — frame-time profiler (per-phase timers) and the
-  instability detector, which must check **both** numerical blow-up (NaN/
-  Inf/threshold) **and** quaternion norm drift (NFR-7).
-- `src/tests/unit_tests/` — Catch2 unit tests + headless scenario/stress
-  tests.
-- `data/`, `contrib/`, `docs/` — as in a standard Chrono-style layout.
+## Build and Test
 
-The `src/engine` headless boundary is load-bearing: it's what lets the test
-suite run without a GPU and is not to be violated for convenience.
+- `cmake -S . -B build`
+- `cmake --build build --config Release --parallel`
+- `ctest --test-dir build -C Release -j 8 --output-on-failure`
+- One group only: add `-L unit`, `-L scenario` or `-L stress`.
+- Check rendering: `ImpulseSandbox.exe --scenario 12 --frames 200 --screenshot out.bmp`
 
-## Build, Test, and Development Commands
-
-- `git submodule update --init --recursive`
-- `cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DBUILD_SANDBOX=ON`
-- `cmake --build build -j`
-- `ctest --test-dir build --output-on-failure`
-- `CMakePresets.json`: `debug`, `release`, `debug-asan`
-  (`-fsanitize=address,undefined` on Linux/Clang; `/RTC1` + debug heap on
-  MSVC). Use `debug-asan` for anything that looks like memory corruption.
+Own code builds at `/W4` or `-Wall -Wextra`; keep it free of warnings.
 
 ## Build System Conventions
 
-- **Physics core stays headless.** Same rule as the prior 2D scope; do not
-  relax it for the 3D rewrite.
-- **Fixed-timestep physics, variable-rate render**, accumulator pattern
-  lives in `src/sandbox`, not in `World::step()`.
-- **No external physics library** in `src/engine`. A small header-only math
-  library (vectors, quaternions, 3x3/4x4 matrices) is acceptable if it adds
-  no runtime dependency; the collision and solver logic itself must be
-  original.
+- **Fixed-timestep physics, variable-rate render.** The accumulator lives in the
+  application, not in `World::step()`.
+- **No external physics or math library** in `src/engine`. Collision and solver
+  logic must be original.
 
 ## 3D-Specific Architecture Invariants
 
-These are non-negotiable and apply to every milestone from M1 onward — see
-`docs/02_ARCHITECTURE.md` for the full rationale:
+These are non-negotiable:
 
 - **Quaternion hygiene.** Orientation is stored as a unit quaternion.
   Integrate angular velocity as `q' = normalize(q + 0.5 * dt * ω_quat * q)`
@@ -85,22 +64,54 @@ These are non-negotiable and apply to every milestone from M1 onward — see
 
 ## Testing Guidelines
 
-- Every new piece of physics math ships with a unit test in the same PR,
-  including quaternion integration and inertia-tensor transform tests
-  specifically (these are the classes of bug that are easy to get subtly
-  wrong in 3D and hard to catch visually).
-- Headless scenario tests: every scenario in `docs/03_USER_FLOW.md` §3, run
-  for a fixed step count, asserting no NaN/Inf, no quaternion norm drift
-  beyond tolerance, and no body escaping a bounded container.
-- Log new bugs found via sandbox testing in `docs/04_TESTING_AND_PROFILING.md`
-  §5 with a regression test, before considering them fixed.
-- `ctest --test-dir build --output-on-failure` must pass before any
-  milestone is considered complete.
+- Every new piece of physics ships with a unit test in the same change. Prefer
+  checks against a formula over checks against recorded output.
+- A new scenario goes into `ScenarioLibrary.h` and the `foreach` range in
+  `CMakeLists.txt`. Its test asserts no NaN/Inf, no quaternion drift, grid and
+  brute force agreeing bit for bit, and no body escaping a container.
+- A bug fix starts with a test that fails.
+- All tests must pass before a change is complete.
 
-## Commit & Milestone Guidelines
+## Commit Guidelines
 
-Short, imperative, capitalized commit subjects (e.g. `Add quaternion norm-drift
-detector`, `Fix inertia tensor frame mismatch in torque application`).
-Commit at each milestone boundary (`docs/06_ROADMAP.md`) describing what
-became true. If a milestone requires deviating from `docs/02_ARCHITECTURE.md`
-or adding a dependency, stop and ask first.
+Short, imperative, capitalized subjects (e.g. `Add hinge joint`, `Fix inertia
+frame mismatch in torque application`). Ask before adding a dependency or
+breaking a rule in this file.
+
+## Roles
+
+Take the matching role for a task. Review your own change as the Reviewer last.
+
+| Role | Owns | Always checks |
+| --- | --- | --- |
+| Solver | `World.h`, `ContactSolver.h`, `Joint.h` | Tall stack still sleeps, pendulum keeps its energy |
+| Collision | `Polyhedron.h`, `NarrowPhase.h`, `BroadPhase.h`, `RayCast.h` | Normal goes from a to b, grid equals brute force |
+| Rendering | `src/render/` | Screenshot of at least two scenarios |
+| Performance | Any | Per-phase timings before and after, same scenario and machine |
+| Reviewer | The whole diff | Rules in this file, missing tests, code that can be deleted |
+
+## Ponytail
+
+Follow [.agents/rules/ponytail.md](.agents/rules/ponytail.md) for every change:
+understand first, then write the least code that fully solves the problem. It
+comes from [Ponytail](https://github.com/DietrichGebert/ponytail) (MIT).
+
+## Token-Saving Tools
+
+Optional tools that each developer installs for themselves. Use one if it is
+available, and never fail a task because it is missing.
+
+| Tool | Type | Use it for |
+| --- | --- | --- |
+| [Caveman](https://github.com/JuliusBrussee/caveman) | Plugin, optional proxy | Short agent replies |
+| [RTK](https://github.com/rtk-ai/rtk) | Command hook | Build, test and git output: `rtk git log` |
+| [Headroom](https://github.com/headroomlabs-ai/headroom) | Local proxy | Long, tool-heavy sessions |
+| [Context Mode](https://github.com/mksglu/context-mode) | Plugin | Very large tool results |
+| [CodeGraph](https://github.com/colbymchenry/codegraph) | Local index | Finding callers: run `codegraph init` once |
+| [Graphify](https://github.com/Graphify-Labs/graphify) | Knowledge graph | Questions across code and docs: `/graphify .` |
+
+- RTK, Headroom and Context Mode all shrink tool output. Pick one, so output is
+  not compressed twice.
+- CodeGraph and Graphify overlap too. CodeGraph suits this repository better: it
+  is small and changes often. Exclude `imgui/` from any index.
+- Read failing test output and compiler errors uncompressed.
